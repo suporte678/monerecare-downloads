@@ -1,0 +1,48 @@
+name: Publish signed Android installer
+on:
+  push:
+    branches: ['upload/*']
+permissions:
+  contents: write
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'suporte678/monerecare-downloads' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify Android signature and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk=MonereCare.apk
+          cert=$("$tools/apksigner" verify --print-certs "$apk" | awk '/certificate SHA-256 digest:/{print $NF}')
+          [[ "$cert" == 72cdcb9a21a81f92dbfecd6d8c500622052cd7cc2f873422cedfd7aac4db6daa ]]
+          "$tools/aapt" dump badging "$apk" > metadata.txt
+          grep -q "^package: name='br.com.matsutech.monerecare.monerecare_app' " metadata.txt
+          ! grep -q '^application-debuggable' metadata.txt || exit 1
+          code=$(sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" metadata.txt)
+          name=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" metadata.txt)
+          [[ "$code" =~ ^[1-9][0-9]*$ && "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "CODE=$code" >> "$GITHUB_ENV"
+          echo "VERSION=$name" >> "$GITHUB_ENV"
+          sha256sum "$apk" > "$apk.sha256"
+      - name: Publish verified APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="android-$CODE"
+          previous=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' | sed -n 's/^android-\([0-9]*\)$/\1/p' | sort -n | tail -1)
+          (( CODE > ${previous:-0} ))
+          gh release create "$tag" --target main --draft --title "MonereCare $VERSION · Android ($CODE)" \
+            --notes "Instale MonereCare.apk no Android. O arquivo .sha256 permite conferir o download." \
+            MonereCare.apk MonereCare.apk.sha256
+          gh release edit "$tag" --draft=false --latest
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
